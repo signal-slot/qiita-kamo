@@ -59,6 +59,10 @@ private: false
 - 投稿/更新: `POST /api/v2/items`, `PATCH /api/v2/items/:id`
 - `grep`（本文全文検索）・タグ/グループ検索は、一覧レスポンスに含まれる本文をクライアント側で横断します。
 
+## ChatGPT からの利用（Qiita Team）
+
+社員ごとにOAuthで認可するリモートMCPサーバーを `mcp/` に用意しています。CLIとは独立して動作します。導入方法と制約は [MCP server README](mcp/README.md) を参照してください。
+
 ## ライセンス
 
 MIT
