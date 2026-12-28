@@ -22,11 +22,14 @@ REDIRECT = "https://chatgpt.com/connector_platform_oauth_redirect"
 
 
 class Tests(unittest.TestCase):
+    prefix = ""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.cfg = Config("example-team.qiita.com", ORIGIN, "qiita-app", "qiita-secret", "chatgpt",
+        self.cfg = Config("example-team.qiita.com", ORIGIN + self.prefix, "qiita-app", "qiita-secret", "chatgpt",
                           "client-secret-" + "0"*32, REDIRECT, Fernet.generate_key().decode(),
                           str(Path(self.tmp.name) / "data.sqlite3"))
+        self.resource = self.cfg.resource
         self.calls = []
         self.items = {
             A: self.item(A, "alice", "private-group"),
@@ -75,36 +78,36 @@ class Tests(unittest.TestCase):
             return httpx.Response(200, json=i)
         return httpx.Response(404)
 
-    def authorize(self, code="1"*40, *, resource=RESOURCE):
-        r = self.client.get("/authorize", params={
+    def authorize(self, code="1"*40, *, resource=None):
+        r = self.client.get(self.cfg.auth_path("/authorize"), params={
             "client_id": self.cfg.mcp_client_id, "redirect_uri": REDIRECT,
             "response_type": "code", "scope": " ".join(SCOPES), "state": "client-state",
-            "code_challenge": CHALLENGE, "code_challenge_method": "S256", "resource": resource,
+            "code_challenge": CHALLENGE, "code_challenge_method": "S256", "resource": resource or self.resource,
         })
         self.assertEqual(r.status_code, 302, r.text)
         start = r.headers["location"]
         flow = parse_qs(urlsplit(start).query)["flow"][0]
         r = self.client.get(start)
         self.assertEqual(r.status_code, 200)
-        r = self.client.post("/link", data={"flow": flow})
+        r = self.client.post(self.cfg.auth_path("/link"), data={"flow": flow})
         self.assertEqual(r.status_code, 303)
         q = parse_qs(urlsplit(r.headers["location"]).query)
         self.assertEqual(q["state"], [flow])
         self.assertEqual(urlsplit(r.headers["location"]).hostname, self.cfg.domain)
-        r = self.client.get("/oauth/qiita/callback", params={"state": flow, "code": code})
+        r = self.client.get(self.cfg.callback_path, params={"state": flow, "code": code})
         self.assertEqual(r.status_code, 302, r.text)
         q = parse_qs(urlsplit(r.headers["location"]).query)
         self.assertEqual(q["state"], ["client-state"])
         self.assertNotEqual(q["code"][0], code)
         # Consumed state can't be replayed.
-        self.assertEqual(self.client.get("/oauth/qiita/callback", params={"state": flow, "code": code}).status_code, 400)
+        self.assertEqual(self.client.get(self.cfg.callback_path, params={"state": flow, "code": code}).status_code, 400)
         return q["code"][0]
 
     def token(self, code, **overrides):
         data = {"grant_type": "authorization_code", "code": code, "client_id": self.cfg.mcp_client_id,
                 "client_secret": self.cfg.mcp_client_secret, "redirect_uri": REDIRECT,
-                "code_verifier": VERIFIER, "resource": RESOURCE} | overrides
-        return self.client.post("/token", data=data)
+                "code_verifier": VERIFIER, "resource": self.resource} | overrides
+        return self.client.post(self.cfg.auth_path("/token"), data=data)
 
     def login(self, code="1"*40):
         c = self.authorize(code)
@@ -116,7 +119,7 @@ class Tests(unittest.TestCase):
         headers = {"Accept": "application/json, text/event-stream", "MCP-Protocol-Version": "2025-06-18"}
         if token:
             headers["Authorization"] = "Bearer " + token
-        return self.client.post("/mcp", headers=headers,
+        return self.client.post(self.cfg.resource_path, headers=headers,
                                 json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}})
 
     def tool(self, token, name, **arguments):
@@ -133,9 +136,18 @@ class Tests(unittest.TestCase):
         response = self.rpc("tools/list")
         self.assertEqual(response.status_code, 401)
         self.assertIn("resource_metadata", response.headers["www-authenticate"])
-        md = self.client.get("/.well-known/oauth-protected-resource/mcp").json()
-        self.assertEqual(md["resource"], RESOURCE)
-        self.assertIn("S256", self.client.get("/.well-known/oauth-authorization-server").json()["code_challenge_methods_supported"])
+        md = self.client.get("/.well-known/oauth-protected-resource" + self.cfg.resource_path).json()
+        self.assertEqual(md["resource"], self.resource)
+        issuer = self.client.get("/.well-known/oauth-authorization-server" + self.cfg.prefix).json()
+        self.assertIn("S256", issuer["code_challenge_methods_supported"])
+        self.assertEqual(issuer["authorization_endpoint"], self.cfg.issuer + "/authorize")
+        self.assertEqual(issuer["token_endpoint"], self.cfg.issuer + "/token")
+        self.assertEqual(issuer["revocation_endpoint"], self.cfg.issuer + "/revoke")
+        self.assertEqual(md["authorization_servers"], [issuer["issuer"]])
+        if self.prefix:
+            for path in ("/mcp", "/authorize", "/token", "/revoke", "/link",
+                         "/.well-known/oauth-authorization-server", "/.well-known/oauth-protected-resource/mcp"):
+                self.assertEqual(self.client.get(path).status_code, 404, path)
         self.assertEqual(self.client.get("/register").status_code, 404)
 
     def test_pkce_resource_and_replay(self):
@@ -147,16 +159,16 @@ class Tests(unittest.TestCase):
         self.assertEqual(self.token(code).status_code, 400)
 
     def test_cookie_and_team_restrictions(self):
-        r = self.client.get("/authorize", params={
+        r = self.client.get(self.cfg.auth_path("/authorize"), params={
             "client_id": self.cfg.mcp_client_id, "redirect_uri": REDIRECT,
             "response_type": "code", "scope": " ".join(SCOPES), "state": "client-state",
-            "code_challenge": CHALLENGE, "code_challenge_method": "S256", "resource": RESOURCE,
+            "code_challenge": CHALLENGE, "code_challenge_method": "S256", "resource": self.resource,
         })
         flow = parse_qs(urlsplit(r.headers["location"]).query)["flow"][0]
         self.assertEqual(self.client.get(r.headers["location"]).status_code, 200)
         self.client.cookies.clear()
-        self.assertEqual(self.client.post("/link", data={"flow": flow}).status_code, 400)
-        self.assertEqual(self.client.get("/oauth/qiita/callback",
+        self.assertEqual(self.client.post(self.cfg.auth_path("/link"), data={"flow": flow}).status_code, 400)
+        self.assertEqual(self.client.get(self.cfg.callback_path,
             params={"state": flow, "code": "1"*40}).status_code, 400)
         from dataclasses import replace
         with self.assertRaises(ValueError):
@@ -165,10 +177,10 @@ class Tests(unittest.TestCase):
             replace(self.cfg, domain="example-team.qiita.com.evil.test")
 
     def test_redirect_rejected(self):
-        r = self.client.get("/authorize", params={
+        r = self.client.get(self.cfg.auth_path("/authorize"), params={
             "client_id": self.cfg.mcp_client_id, "redirect_uri": "https://evil.example/oauth",
             "response_type": "code", "scope": " ".join(SCOPES), "code_challenge": CHALLENGE,
-            "code_challenge_method": "S256", "resource": RESOURCE})
+            "code_challenge_method": "S256", "resource": self.resource})
         self.assertEqual(r.status_code, 400)
 
     def test_individual_accounts_and_posts(self):
@@ -204,17 +216,28 @@ class Tests(unittest.TestCase):
         t = self.login()
         data = {"grant_type": "refresh_token", "refresh_token": t["refresh_token"],
                 "client_id": self.cfg.mcp_client_id, "client_secret": self.cfg.mcp_client_secret,
-                "resource": RESOURCE}
-        r = self.client.post("/token", data=data)
+                "resource": self.resource}
+        r = self.client.post(self.cfg.auth_path("/token"), data=data)
         self.assertEqual(r.status_code, 200, r.text)
         rotated = r.json()
-        self.assertEqual(self.client.post("/token", data=data).status_code, 400)
+        self.assertEqual(self.client.post(self.cfg.auth_path("/token"), data=data).status_code, 400)
         self.assertEqual(self.rpc("tools/list", t["access_token"]).status_code, 401)
         self.assertEqual(self.result(rotated["access_token"], "whoami")["user_id"], "alice")
-        r = self.client.post("/revoke", data={"token": rotated["refresh_token"],
+        r = self.client.post(self.cfg.auth_path("/revoke"), data={"token": rotated["refresh_token"],
             "client_id": self.cfg.mcp_client_id, "client_secret": self.cfg.mcp_client_secret})
         self.assertEqual(r.status_code, 200, r.text)
         self.assertEqual(self.rpc("tools/list", rotated["access_token"]).status_code, 401)
+
+class PrefixedTests(Tests):
+    prefix = "/qiita"
+
+    def test_resource_is_exact_endpoint(self):
+        self.assertEqual(self.cfg.resource, ORIGIN + "/qiita")
+        self.assertEqual(self.cfg.issuer, ORIGIN + "/qiita")
+        self.assertEqual(self.cfg.callback_path, "/qiita/oauth/callback")
+        token = self.login()["access_token"]
+        self.assertEqual(self.result(token, "whoami")["user_id"], "alice")
+
 
 if __name__ == "__main__":
     unittest.main()

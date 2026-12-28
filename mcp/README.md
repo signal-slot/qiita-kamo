@@ -34,7 +34,39 @@ ChatGPT向けOAuthはSDKの認可サーバー機能を利用し、Qiita側の認
 
 ### 1. HTTPSホストを用意する
 
-会社管理下のホストを使います。外部のChatGPTから到達できるHTTPSが必要です。リバースプロキシからループバック `127.0.0.1:8765` に転送し、元のHostを維持してください。
+会社管理下のホストを使います。外部のChatGPTから到達できるHTTPSが必要です。リバースプロキシからループバック `127.0.0.1:8765` に転送し、元のHostとパスを維持してください。
+
+共有MCPホストの場合、`MCP_PUBLIC_URL=https://mcp.example.com/qiita` とすると **MCPエンドポイント自体が /qiita** となります。以下はCaddy 2.10以降の例です。DNS A/AAAAをサーバーに向け、80/443を開き、CaddyにTLSを管理させます。
+
+```caddyfile
+mcp.example.com {
+    @qiita path /qiita /qiita/* /.well-known/oauth-protected-resource/qiita /.well-known/oauth-authorization-server/qiita
+    handle @qiita {
+        request_body {
+            max_size 2MB
+        }
+        reverse_proxy 127.0.0.1:8765
+    }
+    # 追加サービスは同様の handle ブロックを追加する。
+    handle {
+        respond 404
+    }
+}
+```
+
+OAuthの発見用メタデータはサービスパス外の `/.well-known/...` に置かれるので、両方のパスを必ず転送してください。`handle_path` などでパスを取り除かないでください。アクセスログは有効にしないでください。一つのオリジンを共有するため、同じホスト上のサービスは同一の信頼境界に置いてください。
+
+| 用途 | パス（/qiitaの場合） |
+|---|---|
+| MCP | /qiita |
+| OAuth Authorization | /qiita/authorize |
+| OAuth Token | /qiita/token |
+| OAuth Revocation | /qiita/revoke |
+| Qiita OAuth callback | /qiita/oauth/callback |
+| Protected resource metadata | /.well-known/oauth-protected-resource/qiita |
+| Authorization server metadata | /.well-known/oauth-authorization-server/qiita |
+
+オリジンのみを指定する旧来の構成も使用可能です。その場合、MCP URLは /mcp、OAuthエンドポイントはルート配下に配置されます。
 
 - 外部にDB、環境変数、管理ポートを公開しない。
 - 最大リクエストサイズ、レート制限をプロキシで設定する。
@@ -44,7 +76,7 @@ ChatGPT向けOAuthはSDKの認可サーバー機能を利用し、Qiita側の認
 
 ### 2. Qiita Team OAuthアプリを登録する
 
-Qiita公式の[API認証仕様](https://qiita.com/api/v2/docs)に従い、OAuthクライアントを登録し、コールバックURLを `https://<MCPホスト>/oauth/qiita/callback` に設定します。チームオーナーは[チーム別アクセストークンのOAuth発行を許可](https://teams.qiita.com/help/configure-access-token-for-teams-api/)してください。Qiita Teamの `read_qiita_team` と `write_qiita_team` のみをリクエストします。
+Qiita公式の[API認証仕様](https://qiita.com/api/v2/docs)に従い、OAuthクライアントを登録し、コールバックURLを `https://<MCPホスト>/qiita/oauth/callback` に設定します（オリジンのみを指定する場合は `/oauth/qiita/callback`）。チームオーナーは[チーム別アクセストークンのOAuth発行を許可](https://teams.qiita.com/help/configure-access-token-for-teams-api/)してください。Qiita Teamの `read_qiita_team` と `write_qiita_team` のみをリクエストします。
 
 ### 3. 起動
 
@@ -62,7 +94,7 @@ pip install -r requirements.txt
 | 名前 | 内容 |
 |---|---|
 | QIITA_DOMAIN | example-team.qiita.com のようなチーム固有のホスト名 |
-| MCP_PUBLIC_URL | https://mcp.example.com のようなHTTPSオリジン（パスなし） |
+| MCP_PUBLIC_URL | https://mcp.example.com/qiita のようなHTTPSのサービスURL（オリジンのみも可） |
 | QIITA_CLIENT_ID / QIITA_CLIENT_SECRET | Qiita登録アプリの資格情報 |
 | MCP_CLIENT_ID / MCP_CLIENT_SECRET | ChatGPT側の事前登録OAuthクライアントIDとランダムな秘密（32文字以上） |
 | MCP_REDIRECT_URI | ChatGPTのプラグイン設定に表示される正確なコールバックURL |
@@ -85,9 +117,9 @@ python server.py
 
 ### 4. ChatGPTに追加（組織管理者）
 
-[OpenAIの設定ガイド](https://developers.openai.com/api/docs/mcp)を参照し、プラグインのカスタムMCPサーバーに `https://<MCPホスト>/mcp` を追加します。認証方法はOAuthの事前登録クライアント（client_secret_post）を選択し、MCP_CLIENT_ID / MCP_CLIENT_SECRETを設定します。ChatGPTが表示する正確なリダイレクトURIにMCP_REDIRECT_URIを合わせます。動的クライアント登録は行いません。
+[OpenAIの設定ガイド](https://developers.openai.com/api/docs/mcp)を参照し、プラグインのカスタムMCPサーバーに `https://<MCPホスト>/qiita` を追加します（オリジンのみを指定する場合は `/mcp`）。認証方法はOAuthの事前登録クライアント（client_secret_post）を選択し、MCP_CLIENT_ID / MCP_CLIENT_SECRETを設定します。ChatGPTが表示する正確なリダイレクトURIにMCP_REDIRECT_URIを合わせます。動的クライアント登録は行いません。
 
-OAuth discovery: `/.well-known/oauth-authorization-server` と `/.well-known/oauth-protected-resource/mcp`。
+OAuth discovery: `/.well-known/oauth-authorization-server/qiita` と `/.well-known/oauth-protected-resource/qiita`（上記の共有ホスト構成の場合）。
 
 各社員が自身のChatGPTから接続し、Qiita Teamにログイン・認可した後、`whoami` で本人名義を確認します。まず読み取り、その後、明示的な許可を得てテスト用グループに投稿し、実際の投稿者と公開範囲を確認します。
 
@@ -98,7 +130,7 @@ cd mcp
 python -m unittest -v
 ```
 
-テストはモック上流のみで実行し、実際のQiita記事は読み書きしません。2アカウントの分離、本人名義、第三者記事への更新拒否、更新対象グループ維持、OAuthのPKCE、リダイレクトURI、resource、コードの再利用拒否、リフレッシュと取り消しを確認します。
+テストはモック上流のみで実行し、実際のQiita記事は読み書きしません。2アカウントの分離、本人名義、第三者記事への更新拒否、更新対象グループ維持、OAuthのPKCE、リダイレクトURI、resource、コードの再利用拒否、リフレッシュと取り消しを確認します。ルートホストと /qiita の両構成で認可・MCP操作を検証し、パス付き構成ではルートの認可エンドポイントを公開しないことも検証します。
 
 ## セキュリティ、運用上の制約
 
