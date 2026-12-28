@@ -1,0 +1,5 @@
+mcp==1.29.0
+httpx==0.28.1
+cryptography==50.0.0
+uvicorn==0.52.1
+starlette==1.6.0
